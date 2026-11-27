@@ -1,0 +1,14 @@
+VIctory private fork
+====================
+
+This is a private fork/derivative of VIctory (Marvisak/VIctory), via
+trustno1-coder/VIctory-NVIDIA.
+
+Base: df2daaf (VIctory-NVIDIA .7), 2026-11-27.
+License: GPL-3.0-or-later; see LICENSE. The upstream copyright notices remain.
+No game assets, keys, or proprietary SDK binaries are included in this
+repository. Users supply their own game files at runtime. The asset policy in
+.gitignore and docs/asset-policy.md is authoritative.
+
+The upstream history is condensed into the import commit; the upstream
+authors and source are credited here and in FORK.md.
