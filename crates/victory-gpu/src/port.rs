@@ -74,8 +74,53 @@ const MOST: u64 = 512 << 20;
 /// anything else: off, everything as before.
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // Read once, here: the switch of renderer port #1.
-    *ON.get_or_init(|| std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1"))
+    // Read once, here: the switch of renderer port #1 (the hybrid mode also
+    // opens the regions, but keeps a copy in the card's memory for shaders).
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1")
+            || std::env::var("VICTORY_PORT_HYBRID").is_ok_and(|v| v.trim() == "1")
+    })
+}
+
+/// `VICTORY_PORT_HYBRID=1`: the title memory is the CPU side of a copy that
+/// also has a side in the card's memory. Shaders read the card's side; the
+/// CPU fills and refreshes are not copied into a staging in the PC's memory,
+/// and the ranges the title wrote go to the card by a copy on the card
+/// (`Host::card_before`) from this memory itself.
+pub(crate) fn hybrid() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PORT_HYBRID").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Ranges of title memory opened as regions, for [`in_place`] on the hot
+/// fill path (a lock would cost more than the test). `PLACED_N` is the
+/// number of pairs written; ranges are never removed (the view stays).
+static PLACED: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+static PLACED_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn note_region(start: u64, end: u64) {
+    let i = PLACED_N.load(Ordering::Relaxed);
+    if i < PLACED.len() / 2 {
+        PLACED[2 * i].store(start, Ordering::Relaxed);
+        PLACED[2 * i + 1].store(end, Ordering::Relaxed);
+        PLACED_N.store(i + 1, Ordering::Release);
+    }
+}
+
+/// Whether `[at, at + len)` lies in a region the port opened: the bytes a
+/// hybrid copy keeps in title memory need no CPU copy into a staging.
+pub(crate) fn in_place(at: usize, len: usize) -> bool {
+    if !on() || len == 0 {
+        return false;
+    }
+    let at = at as u64;
+    let end = at.saturating_add(len as u64);
+    let n = PLACED_N.load(Ordering::Acquire).min(PLACED.len() / 2);
+    (0..n).any(|i| {
+        let start = PLACED[2 * i].load(Ordering::Relaxed);
+        let stop = PLACED[2 * i + 1].load(Ordering::Relaxed);
+        at >= start && end <= stop
+    })
 }
 
 /// A stretch of title memory opened as a heap through a view of ours.
@@ -113,6 +158,11 @@ pub(crate) fn wanted(at: u64, len: u64) -> bool {
 /// heap. `None` leaves the caller to do what it did before.
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if !wanted(start, len) {
+        return None;
+    }
+    // The hybrid keeps shaders on a card copy of buffers; a window would
+    // have no such copy, and in place alone was the 4-6 fps regression.
+    if window && hybrid() {
         return None;
     }
     let host = crate::host::host()?;
@@ -156,6 +206,7 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
             let r = &regions[n];
             STATS[0].fetch_add(1, Ordering::Relaxed);
             STATS[1].fetch_add(r.end - r.start, Ordering::Relaxed);
+            note_region(r.start, r.end);
             bounds(&regions);
             n
         }

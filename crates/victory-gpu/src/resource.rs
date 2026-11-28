@@ -1912,7 +1912,7 @@ fn targets_seen(last: u64, since: u64, targets: u64, now: u64) -> (u64, u64) {
 /// grown for `settle` ms (`still_ms`; `settle` 0: always kept).
 #[cfg(any(windows, test))]
 fn targets_kept(most: u64, targets: u64, still_ms: u64, settle: u64) -> u64 {
-    if settle > 0 && targets >= most / 2 && still_ms >= settle {
+    if settle > 0 && targets >= (most / 4).min(1u64 << 30) && still_ms >= settle {
         0
     } else {
         most.saturating_sub(targets)

@@ -2085,6 +2085,54 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     drop(freed);
 }
 
+/// Upload and shared buffers [`HostList::upload`] held, kept for the next
+/// copy of the same size class: the two kinds, by size.
+///
+/// Every copy used to make a buffer of its own, and a shared one waited for
+/// its residency (`Host::shared_buffer`): 42,607 upload buffers, 77.9 GB, in
+/// five minutes of run 60. A spare is given back after the list's
+/// submissions have run (`Deferred`'s drop), so nothing reads it again.
+static UPLOAD_SPARE: [Mutex<Spare<Chunk>>; 2] = [const { Mutex::new(Spare::new()) }; 2];
+
+/// The most bytes [`UPLOAD_SPARE`] keeps of each kind
+/// (`VICTORY_UPLOAD_POOL_MB`, 512; 0: none, one buffer per copy as before).
+fn upload_pool_most() -> u64 {
+    static MOST: OnceLock<u64> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_UPLOAD_POOL_MB")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(512)
+            << 20
+    })
+}
+
+/// A kept upload buffer of `size` bytes (a size class), if there is one.
+fn take_upload(shared: bool, size: u64) -> Option<(Chunk, u64)> {
+    let mut spare = UPLOAD_SPARE[usize::from(shared)].lock().unwrap_or_else(|e| e.into_inner());
+    spare.take(size).map(|chunk| (chunk, size))
+}
+
+/// Buffers a list held are done with (its submissions ran): kept for the
+/// next copy of their size, or freed past [`upload_pool_most`].
+fn give_uploads(uploads: Vec<(ID3D12Resource, usize, u64, bool)>) {
+    if uploads.is_empty() {
+        return;
+    }
+    let most = upload_pool_most();
+    let mut freed = Vec::new();
+    for (buffer, data, size, shared) in uploads {
+        let back = UPLOAD_SPARE[usize::from(shared)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .give(Chunk { buffer, data }, size, most);
+        if let Some(chunk) = back {
+            freed.push(chunk);
+        }
+    }
+    drop(freed);
+}
+
 /// Drops spare scratch chunks kept idle when host memory is pressured.
 fn trim_spare_chunks() {
     let freed: Vec<(Chunk, u64)> = {
@@ -2377,7 +2425,7 @@ enum Step {
 struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
-    uploads: Vec<ID3D12Resource>,
+    uploads: Vec<(ID3D12Resource, usize, u64, bool)>,
     /// Standalone upload footprints kept through this list's fence (movie planes).
     plane_uploads: Vec<(Chunk, u64)>,
     /// Title textures whose upload the list's prelude records if the check at
@@ -2429,11 +2477,11 @@ struct Deferred {
 impl Deferred {
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
-    fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
+    fn hold_upload(&mut self, buffer: ID3D12Resource, data: usize, size: u64, shared: bool) {
         ALIVE[6].fetch_add(1, Ordering::Relaxed);
         ALIVE[7].fetch_add(size, Ordering::Relaxed);
         self.upload_bytes += size;
-        self.uploads.push(buffer);
+        self.uploads.push((buffer, data, size, shared));
     }
 
     /// The steps recorded last write title memory: what was brought up to
@@ -2450,6 +2498,7 @@ impl Drop for Deferred {
         give_chunks(std::mem::take(&mut self.plane_uploads));
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+        give_uploads(std::mem::take(&mut self.uploads));
     }
 }
 
@@ -4447,6 +4496,30 @@ impl Host {
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
         let mut dirty = crate::shadow::card_dirty(sent_as);
         gathering.end();
+        // Small dirty ranges cost commands, not bytes: at
+        // `VICTORY_CARD_SEND_GAP` bytes, the unchanged gap between two
+        // ranges is copied too, from the CPU's side (which holds the title's
+        // bytes there), so the card gets fewer, larger copies.
+        static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let gap = *GAP.get_or_init(|| {
+            std::env::var("VICTORY_CARD_SEND_GAP")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0)
+        });
+        if gap > 0 {
+            for (_, ranges) in &mut dirty {
+                ranges.sort_unstable();
+                let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+                for &(a, b) in ranges.iter() {
+                    match out.last_mut() {
+                        Some(last) if a <= last.1.saturating_add(gap) => last.1 = last.1.max(b),
+                        _ => out.push((a, b)),
+                    }
+                }
+                *ranges = out;
+            }
+        }
         if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
             return None;
         }
@@ -4471,7 +4544,11 @@ impl Host {
         let mut looks = None;
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
-        let own = if send::own() { send::take(self, &dirty) } else { None };
+        // A hybrid copy's CPU side is title memory itself; the send path
+        // (`send::record`) copies from `card.staging` without the bias the
+        // placed buffer needs, so such a submission takes the direct path
+        // below, whose source offset adds `shadow.staging_bias()`.
+        let own = if send::own() && !dirty.iter().any(|(s, _)| s.hybrid()) { send::take(self, &dirty) } else { None };
         taking.end();
         if !dirty.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
@@ -4502,8 +4579,9 @@ impl Host {
                             continue;
                         };
                         if own.is_none() {
+                            let bias = shadow.staging_bias();
                             for &(a, b) in ranges {
-                                list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
+                                list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64 + bias, (b - a) as u64);
                             }
                         }
                         let bytes: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
@@ -7314,9 +7392,17 @@ impl HostList {
     /// shortcut: one buffer per copy; pool them once uploads are frequent.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         // With [`card_steps`] the card may be the one that fills it.
-        let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
+        let shared = card_steps::stage() > 1;
+        let class = size.max(1).next_power_of_two().max(4096);
+        let (buffer, data, bytes) = match take_upload(shared, class) {
+            Some((chunk, bytes)) => (chunk.buffer, chunk.data as *mut u8, bytes),
+            None => {
+                let (buffer, data) = if shared { host.shared_buffer(class)? } else { host.upload_buffer(class)? };
+                (buffer, data, class)
+            }
+        };
         name(&buffer, || format!("list upload {size:#x}"));
-        self.deferred().hold_upload(buffer.clone(), size);
+        self.deferred().hold_upload(buffer.clone(), data as usize, bytes, shared);
         Some((buffer, data))
     }
 
@@ -7346,7 +7432,7 @@ impl HostList {
         if len > SCRATCH_CHUNK {
             let (buffer, data) = host.upload_buffer(len)?;
             name(&buffer, || format!("list scratch {len:#x}"));
-            self.deferred().hold_upload(buffer.clone(), len);
+            self.deferred().hold_upload(buffer.clone(), data as usize, len, false);
             return Some((buffer, 0, data));
         }
         // The chunk in use while `len` fits in what is left of it, else the
@@ -7729,49 +7815,120 @@ impl HostList {
         let (mut us, mut bytes) = (std::time::Duration::ZERO, 0u64);
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
-        for (i, step) in self.deferred().copies.iter().enumerate() {
+        let steps = &self.deferred().copies;
+        let mut skip_to = 0usize;
+        for (i, step) in steps.iter().enumerate() {
+            if i < skip_to {
+                continue;
+            }
             if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i) {
                 continue;
             }
             let (started, copied) = match step {
                 &Step::Copy(dst, src, len) => {
                     let started = std::time::Instant::now();
+                    // The run of copies the CPU does: a taken one is the
+                    // card's, and a step of another kind ends the run.
+                    let mut group = vec![(dst, src, len)];
+                    let mut next = i + 1;
+                    while next < steps.len() {
+                        match steps[next] {
+                            Step::Copy(d2, s2, n2) if !taken(next) => {
+                                group.push((d2, s2, n2));
+                                next += 1;
+                            }
+                            _ => break,
+                        }
+                    }
+                    skip_to = next;
                     #[cfg(feature = "diagnostics")]
                     {
-                        copies += 1;
+                        copies += group.len() as u64;
                     }
                     batch.fill();
+                    let bytes: usize = group.iter().map(|c| c.2).sum();
+                    let own = send::own();
+                    // Copies whose sources and destinations do not overlap
+                    // are independent: the title's buffer copies mostly are,
+                    // and they were done one after the other on the
+                    // submitting thread (some 10,000 a frame).
+                    if group.len() >= 4 && bytes >= 64 << 10 && copies_disjoint(&group) {
+                        let work = std::sync::Arc::new(group);
+                        let for_workers = work.clone();
+                        crate::shadow::wide_each(work.len(), move |i| {
+                            let (dst, src, len) = for_workers[i];
+                            if crate::heap_marks::on() && crate::descriptor::in_shader_heap(dst, len) {
+                                crate::heap_marks::prep_wrote();
+                            }
+                            crate::port::copied(dst, src, len);
+                            copy_mapped(dst as *mut u8, src as *const u8, len, true);
+                        });
+                        for &(dst, _, len) in work.iter() {
+                            crate::watch::wrote(dst, len);
+                            if own {
+                                crate::shadow::send_copied(dst, len);
+                            }
+                        }
+                    } else {
+                        for &(dst, src, len) in &group {
+                            if crate::heap_marks::on() && crate::descriptor::in_shader_heap(dst, len) {
+                                crate::heap_marks::prep_wrote();
+                            }
+                            crate::port::copied(dst, src, len);
+                            copy_mapped(dst as *mut u8, src as *const u8, len, true);
+                            crate::watch::wrote(dst, len);
+                            if own {
+                                crate::shadow::send_copied(dst, len);
+                            }
+                        }
+                    }
                     batch.title_written();
-                    // Into a heap's records: the rounds asked for earlier
-                    // did not see it (`crate::heap_marks`).
-                    if crate::heap_marks::on() && crate::descriptor::in_shader_heap(dst, len) {
-                        crate::heap_marks::prep_wrote();
-                    }
-                    crate::port::copied(dst, src, len);
-                    copy_mapped(dst as *mut u8, src as *const u8, len, true);
-                    // With the submission's one asking: the journal learns it.
-                    crate::watch::wrote(dst, len);
-                    // What the card holds there may be another value although
-                    // ours did not change.
-                    if send::own() {
-                        crate::shadow::send_copied(dst, len);
-                    }
-                    (started, len)
+                    (started, bytes)
                 }
-                &Step::Fill(dst, src, len, _) => {
+                &Step::Fill(dst, src, len, ref to) => {
+                    // Fills that go on where the next begins, source and
+                    // destination both, are done as one: the world records
+                    // some 30,000 fills a frame, 22 MB in all, and what costs
+                    // is the steps, not the bytes. The list itself stays as
+                    // recorded, because `card_steps` numbers its steps.
+                    let mut len = len;
+                    if to.is_none() {
+                        let mut next = i + 1;
+                        while next < steps.len() {
+                            match steps[next] {
+                                Step::Fill(d2, s2, n2, None)
+                                    if !taken(next) && dst + len == d2 && src + len == s2 =>
+                                {
+                                    len += n2;
+                                    next += 1;
+                                }
+                                _ => break,
+                            }
+                        }
+                        skip_to = next;
+                    }
                     #[cfg(feature = "diagnostics")]
                     {
                         copies += 1;
                     }
                     crate::port::filled(src, len);
+                    // A hybrid copy's CPU side is title memory: the fill's
+                    // destination is already those bytes, so there is
+                    // nothing to copy. `card_before` sends the range on the
+                    // card from title memory itself.
+                    let in_place = crate::port::in_place(dst, len);
                     if wide_fills() {
-                        batch.fills.push((dst, src, len));
-                        bytes += len as u64;
+                        if !in_place {
+                            batch.fills.push((dst, src, len));
+                            bytes += len as u64;
+                        }
                         continue;
                     }
                     let started = std::time::Instant::now();
-                    copy_mapped(dst as *mut u8, src as *const u8, len, false);
-                    (started, len)
+                    if !in_place {
+                        copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                    }
+                    (started, if in_place { 0 } else { len })
                 }
                 Step::Placed(p) => {
                     let started = std::time::Instant::now();
@@ -8575,7 +8732,7 @@ impl Batch {
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
         // Those known to copy nothing are said so here, unless they are very
         // many: then beside the others.
-        const FEW: usize = 256;
+        const FEW: usize = 8;
         let mut spans = spans;
         let many = spans.len() > FEW;
         if !many {
@@ -8718,7 +8875,7 @@ impl Batch {
         // from what the submission's asking found, before anything is asked
         // and any thread woken. (Thousands of them, the heap's buffer views
         // once a frame: on the threads, below.)
-        const FEW: usize = 256;
+        const FEW: usize = 8;
         let light = crate::watch::light();
         if light && self.refreshes.len() <= FEW {
             let started = std::time::Instant::now();
@@ -8778,6 +8935,21 @@ impl Batch {
             crate::watch::ask_ahead_done();
         }
     }
+}
+
+/// Whether no two copies (destination, source, bytes) touch the same bytes:
+/// then they can be done at once, in any order.
+fn copies_disjoint(copies: &[(usize, usize, usize)]) -> bool {
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(copies.len() * 2);
+    for &(dst, src, len) in copies {
+        if len == 0 {
+            continue;
+        }
+        ranges.push((dst, dst.saturating_add(len)));
+        ranges.push((src, src.saturating_add(len)));
+    }
+    ranges.sort_unstable();
+    ranges.windows(2).all(|w| w[0].1 <= w[1].0)
 }
 
 /// Copies title memory at submission. The ranges were checked against their
@@ -9656,6 +9828,16 @@ impl Meter {
                     per_frame(5),
                     per_frame(6) / 1e3
                 );
+                let top = crate::shadow::top_copies(8);
+                if !top.is_empty() {
+                    let list: Vec<String> = top
+                        .iter()
+                        .map(|&(start, len, bytes, us)| {
+                            format!("{start:#x}+{len:#x}: {:.1} MB, {:.1} ms", bytes as f64 / 1048576.0, us as f64 / 1000.0)
+                        })
+                        .collect();
+                    tracing::info!("host copies by cost since the last line (top {}): {}", top.len(), list.join("; "));
+                }
             }
             let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
             tracing::info!(
