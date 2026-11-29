@@ -7827,14 +7827,36 @@ impl HostList {
             let (started, copied) = match step {
                 &Step::Copy(dst, src, len) => {
                     let started = std::time::Instant::now();
-                    // The run of copies the CPU does: a taken one is the
-                    // card's, and a step of another kind ends the run.
+                    // The refreshes before this run, then a run of copies the
+                    // CPU does, with the refreshes between them: a refresh
+                    // after a copy may see it, so the run's refreshes are
+                    // flushed after its copies. A copy whose destination a
+                    // refresh before it covers must wait for that refresh:
+                    // it starts the next run.
+                    batch.fill();
                     let mut group = vec![(dst, src, len)];
+                    let mut written = true;
                     let mut next = i + 1;
                     while next < steps.len() {
-                        match steps[next] {
+                        match &steps[next] {
                             Step::Copy(d2, s2, n2) if !taken(next) => {
+                                let (d2, s2, n2) = (*d2, *s2, *n2);
+                                let end = d2.saturating_add(n2);
+                                if batch.refreshes.iter().any(|&(_, a, b)| d2 < b && a < end) {
+                                    break;
+                                }
                                 group.push((d2, s2, n2));
+                                written = true;
+                                next += 1;
+                            }
+                            Step::Refresh(shadow, address, n) => {
+                                // The copies since the last refresh write title
+                                // memory: a refresh after them must ask again.
+                                if written {
+                                    batch.title_written();
+                                    written = false;
+                                }
+                                batch.add(shadow, *address, *n);
                                 next += 1;
                             }
                             _ => break,
@@ -7845,9 +7867,12 @@ impl HostList {
                     {
                         copies += group.len() as u64;
                     }
-                    batch.fill();
                     let bytes: usize = group.iter().map(|c| c.2).sum();
                     let own = send::own();
+                    // The copies write title memory: refreshes after them ask
+                    // again (the run's own are flushed below, after the
+                    // copies).
+                    batch.title_written();
                     // Copies whose sources and destinations do not overlap
                     // are independent: the title's buffer copies mostly are,
                     // and they were done one after the other on the
@@ -7882,7 +7907,10 @@ impl HostList {
                             }
                         }
                     }
-                    batch.title_written();
+                    // The run's refreshes, after its copies: one whose range
+                    // a copy writes sees the copy; the copies after a refresh
+                    // whose range they write were left for the next run.
+                    batch.fill();
                     (started, bytes)
                 }
                 &Step::Fill(dst, src, len, ref to) => {
