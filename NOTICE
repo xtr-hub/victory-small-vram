@@ -1,7 +1,7 @@
-VIctory private fork
-====================
+VIctory small-VRAM fork
+=======================
 
-This is a private fork/derivative of VIctory (Marvisak/VIctory), via
+This is an independent fork/derivative of VIctory (Marvisak/VIctory), via
 trustno1-coder/VIctory-NVIDIA.
 
 Base: df2daaf (VIctory-NVIDIA .7), 2026-11-27.

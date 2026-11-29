@@ -1,5 +1,11 @@
 # VIctory on NVIDIA
 
+> **Independent small-VRAM fork.** This repository is GPL-3.0-or-later,
+> contains no game code, assets, keys or SDK binaries, and is not affiliated
+> with Rockstar Games, Take-Two Interactive, Microsoft, Xbox or NVIDIA. Users
+> must supply their own legally obtained game files. Read
+> [DISCLAIMER.md](DISCLAIMER.md) before use.
+
 > **Reporting a problem?** Please attach **both** logs from the run that went
 > wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address
 > bar of File Explorer to get there.

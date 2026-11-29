@@ -1,6 +1,6 @@
-# Private VIctory .7 fork
+# VIctory .7 small-VRAM fork
 
-A private, condensed fork of **VIctory** (`Marvisak/VIctory`), via
+An independent, condensed fork of **VIctory** (`Marvisak/VIctory`), via
 `trustno1-coder/VIctory-NVIDIA`.
 
 - **Base:** `df2daaf` (VIctory-NVIDIA .7), imported in the first commit.
@@ -9,7 +9,7 @@ A private, condensed fork of **VIctory** (`Marvisak/VIctory`), via
   dump, keys, assets or NVIDIA SDK binaries are committed; users supply their
   own files. `.gitignore` and `docs/asset-policy.md` are authoritative.
 
-This private history condenses the work into three commits:
+This history condenses the work into three commits:
 
 - 2026-11-27: the upstream `.7` base and the fork's notice.
 - 2026-11-28: GPU performance work - card-step fills served from a placed
