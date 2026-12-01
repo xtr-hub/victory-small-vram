@@ -4054,7 +4054,9 @@ fn unified_back() -> Option<[bool; mem_class::COUNT]> {
             return None;
         }
         let mut keep = [false; mem_class::COUNT];
-        for name in v.split(',').map(str::trim) {
+        // `,` or `+`: a run's `-Set` list is comma-separated, so a class
+        // list of its own (`VICTORY_UNIFIED_BACK=wc+coherent`) uses `+`.
+        for name in v.split([',', '+']).map(str::trim) {
             match mem_class::NAMES.iter().position(|n| *n == name) {
                 Some(i) => keep[i] = true,
                 None => tracing::warn!(name, "VICTORY_UNIFIED_BACK: no such memory class"),

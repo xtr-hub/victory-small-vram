@@ -12976,6 +12976,18 @@ impl HostList {
                         place::STATS[4].fetch_add(1, Ordering::Relaxed);
                         (started, len)
                     } else if wide_fills() {
+                        if join_fills()
+                            && let Some(last) = batch.fills.last_mut()
+                            && continues(*last, (dst, src, len))
+                        {
+                            last.2 += len;
+                            let n = FILLS_JOINED.fetch_add(1, Ordering::Relaxed) + 1;
+                            if n == 1 || n.is_multiple_of(10_000) {
+                                tracing::info!(joined = n, "fills joined (VICTORY_JOIN_FILLS=1)");
+                            }
+                            bytes += len as u64;
+                            continue;
+                        }
                         batch.fills.push((dst, src, len));
                         bytes += len as u64;
                         continue;
@@ -13868,6 +13880,18 @@ fn wide_fills() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_FILLS").is_none_or(|v| v != "0") && wide_refresh())
 }
 
+/// Whether adjacent fills whose source and destination both continue the
+/// one before are done as one `copy_mapped` (`VICTORY_JOIN_FILLS=1`; off by
+/// default). A fill reads title memory and writes upload memory the card
+/// reads; two that continue each other move the same bytes either way.
+fn join_fills() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_JOIN_FILLS").is_some_and(|v| v == "1"))
+}
+
+/// Fills joined since the start, for the switch's log line.
+static FILLS_JOINED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Whether a submission's textures are brought up to date on several
 /// threads (`VICTORY_WIDE_TEXTURES=0`: one after the other, where the lists
 /// name them, as before).
@@ -14096,6 +14120,16 @@ impl Batch {
         self.refresh_front_spans(&mut due, |staging| staging.memory().1, &|staging| staging.refresh());
     }
 
+    /// `VICTORY_REFRESH_SKIP_AHEAD=1`: a span already covered by
+    /// [`Batch::ahead`] earlier in this submission is not asked about again.
+    /// `ahead` is cleared by [`Batch::title_written`], and a shader write
+    /// removes its copy's entry, so the covered bytes are still current.
+    /// Off by default; a same-binary A/B switch.
+    fn refresh_skip_ahead() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_SKIP_AHEAD").is_some_and(|v| v == "1"))
+    }
+
     /// Executes the span-filtering and parallel refresh portion of
     /// [`Batch::refresh_front`] for `self.front_spans` and `due`.
     fn refresh_front_spans<T: Sync>(
@@ -14122,6 +14156,7 @@ impl Batch {
         if !batch && !self.front_spans.is_empty() {
             crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
         }
+        let skip_ahead = Self::refresh_skip_ahead();
         let mut all = 0usize;
         if !batch && !parallel_sift {
             // Fast path: resolve `(key, from, to)` -> `(span_idx, from, to)`,
@@ -14136,6 +14171,9 @@ impl Batch {
                     continue;
                 };
                 all += 1;
+                if skip_ahead && self.ahead.get(&key).is_some_and(|&(a, b)| a <= from && to <= b) {
+                    continue;
+                }
                 self.ahead.insert(key, (from, to));
                 if !shadow.nothing_new_with(ahead_snap, from, to - from) {
                     self.front_dirty.push((span_idx, from, to));
@@ -14154,6 +14192,9 @@ impl Batch {
                     continue;
                 }
                 all += 1;
+                if skip_ahead && self.ahead.get(&key).is_some_and(|&(a, b)| a <= from && to <= b) {
+                    continue;
+                }
                 self.ahead.insert(key, (from, to));
                 self.front_dirty.push((span_idx, from, to));
             }
@@ -15934,9 +15975,9 @@ struct Meter {
     frames: u32,
     #[cfg(feature = "diagnostics")]
     copy_stats_frames: u64,
-    /// Every presented frame's length since the last long `frame times` line (diagnostics: for
+    /// Every presented frame's length since the last long `frame times` line (for
     /// the percentiles of `scripts\bench.ps1`), taken from [`Meter::intervals`].
-    #[cfg(feature = "diagnostics")]
+    /// In a diagnostics build always; in a release build with `VICTORY_FRAMELOG=1`.
     each: FrameTimes,
     drawn: u64,
     logged: std::time::Instant,
@@ -15958,7 +15999,21 @@ struct Meter {
 /// the 5-second line has one second's average, the percentiles need every frame. Frames
 /// the title presents, so with frame generation these are the rendered ones. Filled from the
 /// intervals the meter measures for [`frame_times_line`], not by a clock of its own.
-#[cfg(feature = "diagnostics")]
+/// Whether the long `frame times` line (the per-frame lengths `low-fps.ps1`
+/// reads) is kept: always in a diagnostics build, and in a release build
+/// with `VICTORY_FRAMELOG=1`.
+fn framelog_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        true
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_FRAMELOG").is_some_and(|v| v == "1"))
+    }
+}
+
 #[derive(Default)]
 struct FrameTimes {
     since: Option<std::time::Instant>,
@@ -15967,7 +16022,6 @@ struct FrameTimes {
     lost: u64,
 }
 
-#[cfg(feature = "diagnostics")]
 impl FrameTimes {
     const MAX: usize = 50_000;
 
@@ -16026,7 +16080,6 @@ impl Meter {
             frames: 0,
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
-            #[cfg(feature = "diagnostics")]
             each: FrameTimes::default(),
             drawn: crate::draw::drawn(),
             logged: now,
@@ -16115,8 +16168,9 @@ impl Meter {
         if elapsed < std::time::Duration::from_secs(1) {
             return;
         }
-        #[cfg(feature = "diagnostics")]
-        self.each.add(&self.intervals);
+        if framelog_on() {
+            self.each.add(&self.intervals);
+        }
         frame_times_line(&mut self.intervals);
         {
             // The placement ledger, every 5 seconds (see docs/memory-separation.md).
@@ -16291,8 +16345,9 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
-            #[cfg(feature = "diagnostics")]
-            self.each.line();
+            if framelog_on() {
+                self.each.line();
+            }
             crate::procmem::line();
             crate::hwrt::report_line(frames);
             let table_slot_drops = crate::draw::take_table_slot_drops();
