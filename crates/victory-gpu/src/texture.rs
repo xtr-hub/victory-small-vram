@@ -111,6 +111,9 @@ struct Gpu {
     linear: ID3D12Resource,
     /// Its pool size ([`linear_buffer`]; 0: not pooled).
     pooled: u64,
+    /// Bytes taken from the card-detile budget ([`crate::gpudetile::reserve`];
+    /// 0 when no budget is set).
+    reserved: u64,
     raw: crate::gpudetile::Raw,
     jobs: Vec<crate::gpudetile::Job>,
     /// The submission whose prelude last recorded the detiling (one
@@ -149,7 +152,12 @@ pub(crate) fn trim_spare_linear() {
 /// A device-local buffer of `total` bytes shaders may write, in the common
 /// state, and its pool size (0: not pooled). Its contents are whatever the
 /// last texture left: the card writes every row's own bytes anew.
-fn linear_buffer(host: &crate::host::Host, total: u64) -> Option<(ID3D12Resource, u64)> {
+fn linear_buffer(host: &crate::host::Host, total: u64, pool: bool) -> Option<(ID3D12Resource, u64)> {
+    // A budgeted buffer is not pooled: its bytes go back to the budget when
+    // the staging buffer goes, not when the pool next lets go of it.
+    if !pool {
+        return host.uav_buffer(total).map(|b| (b, 0));
+    }
     let size = total.max(64 << 10).next_power_of_two();
     if size > LINEAR_ITEM_MOST {
         return host.uav_buffer(total).map(|b| (b, 0));
@@ -295,6 +303,20 @@ fn partial_written() -> bool {
 fn hot_textures() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_HOT").is_none_or(|v| v != "0"))
+}
+
+/// Whether a texture whose memory the runtime is remapping is left as it
+/// was until its next refresh instead of the submission waiting for the
+/// mapping to hold still (`VICTORY_TEXTURE_TRY=1`; off by default). Only a
+/// texture with a previous fill takes it, and never an `exact` one (a
+/// stream notice) or a hot one (written every frame: a video or the UI).
+/// The staging buffer keeps its previous contents, so a draw shows the whole
+/// earlier texture, never a partly uploaded one. Waits for title memory to
+/// hold still were 60-208 ms of a flood's texture refreshes (timeline
+/// 12-02 06:47).
+fn try_mapping() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_TRY").is_some_and(|v| v == "1"))
 }
 
 /// Where in the turn's frames a texture's turn falls. By its 64 KB block
@@ -851,13 +873,14 @@ impl Drop for Staging {
         use std::sync::atomic::Ordering::Relaxed;
         STAGED[0].fetch_sub(1, Relaxed);
         STAGED[1].fetch_sub(self.bytes, Relaxed);
-        if let Some(gpu) = &self.gpu
-            && gpu.pooled != 0
-        {
-            let mut all = SPARE_LINEAR.lock().unwrap_or_else(|e| e.into_inner());
-            if all.1 + gpu.pooled <= LINEAR_POOL_MOST {
-                all.1 += gpu.pooled;
-                all.0.entry(gpu.pooled).or_default().push(SpareLinear(gpu.linear.clone()));
+        if let Some(gpu) = &self.gpu {
+            crate::gpudetile::release(gpu.reserved);
+            if gpu.pooled != 0 {
+                let mut all = SPARE_LINEAR.lock().unwrap_or_else(|e| e.into_inner());
+                if all.1 + gpu.pooled <= LINEAR_POOL_MOST {
+                    all.1 += gpu.pooled;
+                    all.0.entry(gpu.pooled).or_default().push(SpareLinear(gpu.linear.clone()));
+                }
             }
         }
     }
@@ -2400,7 +2423,25 @@ impl Staging {
                 return size;
             }
         }
-        let _mapped = if no_wait() && !exact {
+        // `VICTORY_TEXTURE_TRY=1`: never wait for the runtime's remapping
+        // for a texture that was filled before and is neither exact (a
+        // stream notice) nor hot (written every frame). It keeps its
+        // previous contents until the next refresh; a draw shows the whole
+        // earlier texture, not a partly uploaded one.
+        let frame = crate::frame::current();
+        let hot = hot_textures() && frame < last.hot_until;
+        let try_now = try_mapping() && last.hash.is_some() && !exact && !hot;
+        let tried = if try_now {
+            Some(crate::watch::title_memory_reading_of_now(self.memory as usize, size))
+        } else {
+            None
+        };
+        let _mapped = if let Some(now) = tried {
+            match now {
+                Some(mapped) => mapped,
+                None => return 0,
+            }
+        } else if no_wait() && !exact {
             // Not waited for: while the runtime remaps title memory the
             // texture is read through the kernel instead, whole or not at
             // all (`no_wait`).
@@ -3228,16 +3269,38 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     // subresource can be detiled so, and the buffer they write. Only full
     // textures starting at mip 0 use the GPU path so `footprints` matches
     // `0..mips` per slice and the upload buffer begins at GPU offset 0.
-    let gpu = if first == 0 && level0 == 0 && crate::gpudetile::on() && crate::gpudetile::detiler().is_some() {
+    // `VICTORY_GPU_DETILE_MIN_MB` keeps small textures on the PC path: the
+    // card's way needs a second, linear buffer per texture, and thousands
+    // of small ones filled the card in the all-textures test. The room
+    // check keeps it off while the card is at its texture line, where the
+    // extra buffer would push other textures out.
+    let gpu = if first == 0
+        && level0 == 0
+        && total >= crate::gpudetile::min_bytes()
+        && crate::gpudetile::room_now()
+        && crate::gpudetile::on()
+        && crate::gpudetile::detiler().is_some()
+        && crate::gpudetile::reserve(total.max(64 << 10))
+    {
+        let budgeted = crate::gpudetile::pool_bytes() != 0;
+        let reserved = if budgeted { total.max(64 << 10) } else { 0 };
         let raw = crate::gpudetile::raw_layout(&layout);
         let jobs = crate::gpudetile::jobs(&layout, &footprints, &rows, mips, &raw);
-        let linear = jobs.as_ref().and_then(|_| linear_buffer(host, total));
+        let linear = jobs.as_ref().and_then(|_| linear_buffer(host, total, !budgeted));
         match (jobs, linear) {
             (Some(jobs), Some((linear, pooled))) => {
                 crate::gpudetile::STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Some(Gpu { linear, pooled, raw, jobs, recorded: std::sync::atomic::AtomicU64::new(0) })
+                Some(Gpu {
+                    linear,
+                    pooled,
+                    reserved,
+                    raw,
+                    jobs,
+                    recorded: std::sync::atomic::AtomicU64::new(0),
+                })
             }
             _ => {
+                crate::gpudetile::release(reserved);
                 crate::gpudetile::STATS[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 None
             }

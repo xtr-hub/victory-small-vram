@@ -60,6 +60,89 @@ pub(crate) fn on() -> bool {
     }
 }
 
+/// `VICTORY_GPU_DETILE_MIN_MB`: with `VICTORY_GPU_DETILE=1`, only textures
+/// whose upload buffer is at least this many MB are detiled on the card;
+/// smaller ones keep the PC path, so the extra linear buffer the card's way
+/// needs is not made for every small texture (the all-textures test filled
+/// 8 GB and left the queue 600 frames behind). 0 (unset) is every texture,
+/// as before.
+pub(crate) fn min_bytes() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("VICTORY_GPU_DETILE_MIN_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+            .saturating_mul(1 << 20)
+    })
+}
+
+/// Whether the card has room for the extra linear buffer the card's detile
+/// makes right now: [`crate::resource::room_lately`], which asks the system
+/// at most ten times a second. The all-textures test filled the card and
+/// left the texture queue 600 frames behind; the extra buffer is only worth
+/// making while there is room.
+pub(crate) fn room_now() -> bool {
+    #[cfg(windows)]
+    {
+        crate::resource::room_lately()
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+/// `VICTORY_GPU_DETILE_POOL_MB`: the most bytes of the card's linear buffers
+/// for the card's detile that may be alive at once (0 or unset: no limit, as
+/// before). Every texture detiled on the card holds one for as long as its
+/// staging buffer lives; on an 8 GB card thousands of them filled the card
+/// (the all-textures test left the texture queue 600 frames behind). Past
+/// this budget a texture keeps the PC path.
+pub(crate) fn pool_bytes() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("VICTORY_GPU_DETILE_POOL_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+            .saturating_mul(1 << 20)
+    })
+}
+
+/// Bytes of the card's linear buffers alive now (see [`pool_bytes`]).
+static LIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Takes `bytes` of the linear-buffer budget for a texture detiled on the
+/// card; false when it would pass the budget (0: no budget, always true).
+pub(crate) fn reserve(bytes: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let budget = pool_bytes();
+    if budget == 0 {
+        return true;
+    }
+    if bytes > budget {
+        return false;
+    }
+    let mut now = LIVE.load(Relaxed);
+    loop {
+        if now.saturating_add(bytes) > budget {
+            return false;
+        }
+        match LIVE.compare_exchange_weak(now, now + bytes, Relaxed, Relaxed) {
+            Ok(_) => return true,
+            Err(seen) => now = seen,
+        }
+    }
+}
+
+/// Gives back what [`reserve`] took (`0`: nothing was counted).
+pub(crate) fn release(bytes: u64) {
+    if bytes != 0 {
+        LIVE.fetch_sub(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// The root constants of one dispatch (see [`SOURCE`]'s cbuffer).
 pub(crate) const CONSTANTS: usize = 22;
 
